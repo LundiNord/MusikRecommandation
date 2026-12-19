@@ -1,0 +1,222 @@
+"""Small API clients for ListenBrainz, MusicBrainz and Jellyfin."""
+
+import time
+from urllib.parse import quote, urlsplit
+
+import requests
+
+from .recommend import Album, OwnedAlbum
+
+LISTENBRAINZ = "https://api.listenbrainz.org"
+LISTENBRAINZ_LABS = "https://labs.api.listenbrainz.org"
+MUSICBRAINZ = "https://musicbrainz.org/ws/2"
+SIMILARITY_ALGORITHM = (
+    "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
+)
+
+TIMEOUT = 30
+MAX_ATTEMPTS = 4
+MAX_WAIT = 60
+JELLYFIN_PAGE = 500
+MUSICBRAINZ_BATCH = 50
+
+
+class ApiError(Exception):
+    """A problem worth showing to the user as a plain message."""
+
+
+class Http:
+    """GET JSON, with an optional minimum interval between requests to the same host."""
+
+    def __init__(self, user_agent, session=None, sleep=time.sleep, clock=time.monotonic):
+        self.session = session or requests.Session()
+        self.user_agent = user_agent
+        self.sleep = sleep
+        self.clock = clock
+        self._last_request = {}
+
+    def get(self, url, params=None, headers=None, interval=0.0):
+        """Return the decoded JSON, or None for 204 No Content."""
+        host = urlsplit(url).netloc
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            self._throttle(host, interval)
+            try:
+                response = self.session.get(
+                    url,
+                    params=params,
+                    headers={
+                        "User-Agent": self.user_agent,
+                        "Accept": "application/json",
+                        **(headers or {}),
+                    },
+                    timeout=TIMEOUT,
+                )
+            except requests.RequestException as error:
+                raise ApiError(f"Could not reach {host}: {error}") from error
+            # MusicBrainz signals rate limiting with 503 instead of 429.
+            if response.status_code in (429, 503) and attempt < MAX_ATTEMPTS:
+                self.sleep(_retry_delay(response, attempt))
+                continue
+            return _decode(response, host)
+
+    def _throttle(self, host, interval):
+        last = self._last_request.get(host)
+        if last is not None:
+            wait = interval - (self.clock() - last)
+            if wait > 0:
+                self.sleep(wait)
+        self._last_request[host] = self.clock()
+
+
+def _retry_delay(response, attempt):
+    """Wait as long as the server asks, but at least a little longer on every attempt."""
+    for header in ("X-RateLimit-Reset-In", "Retry-After"):
+        try:
+            return min(max(float(response.headers[header]), 2**attempt), MAX_WAIT)
+        except (KeyError, ValueError):
+            continue
+    return 2**attempt
+
+
+def _decode(response, host):
+    status = response.status_code
+    if status == 204:
+        return None
+    if status in (401, 403):
+        raise ApiError(f"{host} refused the request (HTTP {status}). Check the token or API key.")
+    if status >= 400:
+        raise ApiError(f"{host} answered with HTTP {status}{_error_detail(response)}")
+    if "Verifying your browser" in response.text[:1000]:
+        raise ApiError(
+            f"{host} answered with its browser verification page instead of data.\n"
+            "It is blocking scripts right now. Wait a while and try again."
+        )
+    try:
+        return response.json()
+    except ValueError as error:
+        raise ApiError(f"{host} did not answer with JSON. Is the address correct?") from error
+
+
+def _error_detail(response):
+    try:
+        message = response.json().get("error")
+    except (ValueError, AttributeError):
+        message = None
+    return f": {message}" if message else "."
+
+
+class ListenBrainz:
+    def __init__(self, http, username, token):
+        self.http = http
+        self.username = username
+        self._auth = {"Authorization": f"Token {token}"}
+
+    def top_artists(self, range_, count=100):
+        return self._stats("artists", "artists", range_, count)
+
+    def top_release_groups(self, range_, count=100):
+        return self._stats("release-groups", "release_groups", range_, count)
+
+    def _stats(self, path, key, range_, count):
+        data = self.http.get(
+            f"{LISTENBRAINZ}/1/stats/user/{quote(self.username, safe='')}/{path}",
+            params={"range": range_, "count": count},
+            headers=self._auth,
+            interval=1,
+        )
+        if data is None:
+            raise ApiError(
+                f"ListenBrainz has no statistics for '{self.username}' in the range '{range_}' yet. "
+                "Try another one, for example --range year."
+            )
+        return data["payload"][key]
+
+    def similar_artists(self, artist_mbid):
+        # The labs API is a separate host and needs no token, so none is sent.
+        return self.http.get(
+            f"{LISTENBRAINZ_LABS}/similar-artists/json",
+            params={"artist_mbids": artist_mbid, "algorithm": SIMILARITY_ALGORITHM},
+            interval=1,
+        ) or []
+
+    def popular_release_groups(self, artist_mbid):
+        """Release group MBIDs of an artist, most listened first."""
+        groups = self.http.get(
+            f"{LISTENBRAINZ}/1/popularity/top-release-groups-for-artist/{artist_mbid}",
+            headers=self._auth,
+            interval=1,
+        ) or []
+        groups = sorted(groups, key=lambda g: g.get("total_listen_count") or 0, reverse=True)
+        return [g["release_group_mbid"] for g in groups if g.get("release_group_mbid")]
+
+
+class MusicBrainz:
+    def __init__(self, http):
+        self.http = http
+
+    def albums(self, mbids):
+        """Look up release groups in batches. Returns {mbid: Album}."""
+        mbids = list(dict.fromkeys(mbids))
+        found = {}
+        for start in range(0, len(mbids), MUSICBRAINZ_BATCH):
+            batch = mbids[start : start + MUSICBRAINZ_BATCH]
+            data = self.http.get(
+                f"{MUSICBRAINZ}/release-group",
+                params={"query": f"rgid:({' OR '.join(batch)})", "fmt": "json", "limit": 100},
+                interval=1,
+            )
+            for group in (data or {}).get("release-groups", []):
+                found[group["id"]] = Album(
+                    mbid=group["id"],
+                    title=group["title"],
+                    artist="".join(
+                        credit["name"] + (credit.get("joinphrase") or "")
+                        for credit in group.get("artist-credit", [])
+                    ),
+                    year=(group.get("first-release-date") or "")[:4],
+                    primary_type=group.get("primary-type") or "",
+                    secondary_types=tuple(group.get("secondary-types") or ()),
+                )
+        return found
+
+
+class Jellyfin:
+    def __init__(self, http, url, api_key):
+        self.http = http
+        self.url = url.rstrip("/")
+        self._auth = {"Authorization": f'MediaBrowser Token="{api_key}"'}
+
+    def albums(self):
+        owned = []
+        start = 0
+        while True:
+            page = self.http.get(
+                f"{self.url}/Items",
+                params={
+                    "IncludeItemTypes": "MusicAlbum",
+                    "Recursive": "true",
+                    "Fields": "ProviderIds",
+                    "SortBy": "SortName",
+                    "StartIndex": start,
+                    "Limit": JELLYFIN_PAGE,
+                },
+                headers=self._auth,
+            )
+            if not isinstance(page, dict) or "Items" not in page:
+                raise ApiError("Jellyfin sent an unexpected answer. Check the url in the config.")
+            items = page["Items"]
+            owned.extend(_owned_album(item) for item in items)
+            start += len(items)
+            if not items or start >= page.get("TotalRecordCount", 0):
+                return owned
+
+
+def _owned_album(item):
+    artists = {artist["Name"] for artist in item.get("AlbumArtists") or [] if artist.get("Name")}
+    if item.get("AlbumArtist"):
+        artists.add(item["AlbumArtist"])
+    return OwnedAlbum(
+        title=item.get("Name") or "",
+        artists=tuple(sorted(artists)),
+        mbid=(item.get("ProviderIds") or {}).get("MusicBrainzReleaseGroup"),
+    )

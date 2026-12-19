@@ -1,0 +1,12 @@
+# Copy this file to config.toml and fill it in. config.toml is ignored by git.
+
+[listenbrainz]
+username = ""
+token = ""      # https://listenbrainz.org/settings/
+
+[jellyfin]
+url = ""        # e.g. "http://192.168.1.10:8096"
+api_key = ""    # Jellyfin: Dashboard > API Keys
+
+[musicbrainz]
+contact = ""    # Email or website. Sent to ListenBrainz, MusicBrainz and Jellyfin in the User-Agent.

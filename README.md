@@ -1,0 +1,43 @@
+# musikrecommandation
+
+Recommends albums to buy from your recent ListenBrainz listening and leaves out
+everything that is already in Jellyfin. It prints two lists:
+
+- **You play these but don't own them**: your most played albums missing from Jellyfin
+- **New discoveries**: popular albums by artists similar to your top artists
+
+## Setup
+
+```sh
+cp config.example.toml config.toml
+chmod 600 config.toml
+```
+
+Fill in `config.toml`. MetaBrainz requires a contact (email or website) from every
+API client, so the script does not run without one.
+
+## Usage
+
+```sh
+uv run musikrecommandation
+uv run musikrecommandation --range year --limit 20 --output shopping.md
+```
+
+The result is also saved to `recommendations.md`, which is overwritten on every run.
+A run takes around a minute because MetaBrainz allows one request per second.
+
+## Good to know
+
+- An album counts as owned if its MusicBrainz release group ID matches, or if artist
+  and title match. Edition suffixes such as "(Deluxe Edition)" are ignored. If an artist
+  has several albums with the same title, owning one hides the others.
+- Singles, live albums, compilations and remixes are left out, and so are albums that
+  ListenBrainz could not link to MusicBrainz.
+- ListenBrainz sometimes answers scripts with a "Verifying your browser" page. The
+  script then stops with a message. Try again later.
+
+## Tests
+
+```sh
+uv run pytest
+```
