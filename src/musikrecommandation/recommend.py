@@ -38,6 +38,7 @@ class Album:
     year: str = ""
     primary_type: str = ""
     secondary_types: tuple = ()
+    official: bool = True
 
     @property
     def url(self):
@@ -45,8 +46,10 @@ class Album:
 
     @property
     def worth_buying(self):
-        return self.primary_type in WANTED_TYPES and not (
-            UNWANTED_SECONDARY_TYPES & set(self.secondary_types)
+        return (
+            self.official
+            and self.primary_type in WANTED_TYPES
+            and not UNWANTED_SECONDARY_TYPES & set(self.secondary_types)
         )
 
 

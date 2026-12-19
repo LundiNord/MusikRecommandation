@@ -221,3 +221,15 @@ def test_broken_cache_file_does_not_stop_the_script(cache_folder, capsys):
     path.write_text("this is not a database, just some text that is long enough to be read")
     app.open_cache(refresh=False).put("kind", {"a": 1}, days=1)
     assert "continuing without the cache" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("statuses, wanted", [
+    (["Bootleg"], False), (["Bootleg", "Promotion"], False),
+    (["Bootleg", "Official"], True), (["Bootleg", None], True), ([], True),
+])
+def test_bootlegs_are_not_worth_buying(statuses, wanted):
+    group = {"id": "a", "title": "Complete Unplugged", "primary-type": "Album",
+             "releases": [{"status": status} if status else {} for status in statuses]}
+    client = MusicBrainz(make_http([reply({"release-groups": [group]})]))
+    assert client.albums(["a"])["a"].worth_buying is wanted
+    assert client.albums(["a"])["a"].worth_buying is wanted  # from the cache

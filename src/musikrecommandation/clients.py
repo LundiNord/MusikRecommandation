@@ -26,6 +26,8 @@ MUSICBRAINZ_BATCH = 50
 SIMILAR_ARTISTS_DAYS = 30
 POPULAR_ALBUMS_DAYS = 14
 ALBUM_DETAILS_DAYS = 30
+# Change this name when the fields of Album change, so old entries are fetched again.
+ALBUM_CACHE = "album-2"
 
 
 class ApiError(Exception):
@@ -176,7 +178,7 @@ class MusicBrainz:
 
     def albums(self, mbids):
         """Look up release groups. Returns {mbid: Album}, without those that were not found."""
-        wanted = {mbid: self.cache.get("album", mbid) for mbid in mbids}
+        wanted = {mbid: self.cache.get(ALBUM_CACHE, mbid) for mbid in mbids}
         found = {
             mbid: Album(**{**data, "secondary_types": tuple(data["secondary_types"])})
             for mbid, data in wanted.items()
@@ -205,14 +207,20 @@ class MusicBrainz:
                     year=(group.get("first-release-date") or "")[:4],
                     primary_type=group.get("primary-type") or "",
                     secondary_types=tuple(group.get("secondary-types") or ()),
+                    official=_is_official(group.get("releases") or []),
                 )
             # Unknown albums are stored as None, so they are not looked up on every run.
             self.cache.put(
-                "album",
+                ALBUM_CACHE,
                 {mbid: asdict(found[mbid]) if mbid in found else None for mbid in batch},
                 ALBUM_DETAILS_DAYS,
             )
         return found
+
+
+def _is_official(releases):
+    """False if all releases are known to be bootlegs, promos or similar."""
+    return not releases or any(r.get("status") in (None, "Official") for r in releases)
 
 
 class Jellyfin:

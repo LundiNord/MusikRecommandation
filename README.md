@@ -43,8 +43,8 @@ Your listening statistics and your Jellyfin library are always read fresh. Use
   and title match. Edition suffixes such as "(Deluxe Edition)",
   disc numbers and umlaut spellings (ö/oe) are ignored. If an artist
   has several albums with the same title, owning one hides the others.
-- Singles, live albums, compilations and remixes are left out, and so are albums that
-  ListenBrainz could not link to MusicBrainz.
+- Singles, live albums, compilations, remixes and bootlegs are left out, and so are
+  albums that ListenBrainz could not link to MusicBrainz.
 - ListenBrainz sometimes answers scripts with a "Verifying your browser" page. The
   script then stops with a message. Try again later.
 
