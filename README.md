@@ -42,3 +42,7 @@ A run takes around a minute because MetaBrainz allows one request per second.
 ```sh
 uv run pytest
 ```
+
+## License
+
+[MIT](LICENSE)
