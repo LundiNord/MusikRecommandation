@@ -4,7 +4,15 @@ import pytest
 import requests
 
 import musikrecommandation as app
-from musikrecommandation.clients import ApiError, Http, Jellyfin, ListenBrainz
+from musikrecommandation.cache import DAY, MISSING, Cache
+from musikrecommandation.clients import MAX_ATTEMPTS, ApiError, Http, Jellyfin, ListenBrainz, MusicBrainz
+
+
+@pytest.fixture(autouse=True)
+def cache_folder(tmp_path, monkeypatch):
+    """Keep the tests away from the real cache."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    return tmp_path / "cache"
 
 
 def reply(body=None, status=200, headers=None):
@@ -60,7 +68,7 @@ def test_waits_grow_when_the_server_stays_busy():
 
 def test_rate_limit_gives_up():
     with pytest.raises(ApiError, match="429"):
-        make_http([reply({}, 429)] * 4).get("https://example.org")
+        make_http([reply({}, 429)] * MAX_ATTEMPTS).get("https://example.org")
 
 
 def test_requests_to_one_host_are_spaced():
@@ -140,8 +148,76 @@ def test_whole_run(tmp_path, monkeypatch, capsys):
     assert "- [ ] **Fav** - [Want \\[It\\]](https://musicbrainz.org/release-group/want) (1999): 3 listens" in markdown
     assert "Hit" in markdown and "Have It" not in markdown
 
-    for url, _, headers in session.calls:
+    def requested_again(*options):
+        session.calls.clear()
+        app.main(["--config", str(config), "--output", str(output), *options])
+        assert output.read_text() == markdown
+        return [url.rsplit("/", 1)[1] for url, _, _ in session.calls]
+
+    first_run = list(session.calls)
+    assert requested_again() == ["Items", "artists", "release-groups"]
+    assert len(requested_again("--refresh")) == len(first_run)
+
+    for url, _, headers in first_run:
         assert headers["User-Agent"] == "musikrecommandation/0.1.0 ( me@example.org )"
         auth = headers.get("Authorization", "")
         assert ("lbtoken" in auth) == url.startswith("https://api.listenbrainz.org/")
         assert ("jfkey" in auth) == url.startswith("http://jelly/")
+
+
+def test_cache_expires_and_survives_a_restart(tmp_path):
+    now = [0]
+    path = tmp_path / "sub" / "cache.sqlite"
+    cache = Cache(path, clock=lambda: now[0])
+    cache.put("kind", {"full": [1], "empty": [], "none": None}, days=30)
+    cache = Cache(path, clock=lambda: now[0])
+    assert [cache.get("kind", key) for key in ("full", "empty", "none")] == [[1], [], None]
+    assert cache.get("other", "full") is MISSING
+    now[0] = 4 * DAY
+    assert cache.get("kind", "full") == [1]
+    assert cache.get("kind", "empty") is MISSING and cache.get("kind", "none") is MISSING
+    now[0] = 30 * DAY
+    assert cache.get("kind", "full") is MISSING
+
+
+def test_refresh_keeps_old_entries_for_later_runs(tmp_path):
+    path = tmp_path / "cache.sqlite"
+    Cache(path).put("kind", {"a": [1], "b": [2]}, days=1)
+    refreshing = Cache(path, refresh=True)
+    assert refreshing.get("kind", "a") is MISSING
+    refreshing.put("kind", {"a": [3]}, days=1)
+    assert refreshing.get("kind", "a") == [3]
+    assert Cache(path).get("kind", "b") == [2]
+
+
+def test_musicbrainz_only_asks_for_unknown_albums():
+    def group(mbid):
+        return {"id": mbid, "title": mbid, "primary-type": "Album", "secondary-types": ["Live"]}
+
+    cache = Cache()
+    http = make_http([reply({"release-groups": [group("a")]}), reply({"release-groups": [group("b")]})])
+    first = MusicBrainz(http, cache).albums(["a", "gone"])
+    second = MusicBrainz(http, cache).albums(["a", "gone", "b"])
+    assert set(first) == {"a"} and set(second) == {"a", "b"}
+    assert second["a"] == first["a"]
+    assert http.session.calls[1][1]["query"] == "rgid:(b)"
+
+
+def test_browser_check_is_never_cached():
+    cache = Cache()
+    http = make_http([
+        reply("<!DOCTYPE html><title>Verifying your browser</title>"),
+        reply([{"release_group_mbid": "a", "total_listen_count": 1}]),
+    ])
+    client = ListenBrainz(http, "me", "secret", cache)
+    with pytest.raises(ApiError):
+        client.popular_release_groups("artist")
+    assert client.popular_release_groups("artist") == ["a"]
+
+
+def test_broken_cache_file_does_not_stop_the_script(cache_folder, capsys):
+    path = cache_folder / "musikrecommandation" / "cache-v1.sqlite"
+    path.parent.mkdir(parents=True)
+    path.write_text("this is not a database, just some text that is long enough to be read")
+    app.open_cache(refresh=False).put("kind", {"a": 1}, days=1)
+    assert "continuing without the cache" in capsys.readouterr().err

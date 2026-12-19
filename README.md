@@ -24,7 +24,18 @@ uv run musikrecommandation --range year --limit 20 --output shopping.md
 ```
 
 The result is also saved to `recommendations.md`, which is overwritten on every run.
-A run takes around a minute because MetaBrainz allows one request per second.
+The first run takes around a minute because MetaBrainz allows one request per second.
+
+## Cache
+
+To keep the load on MetaBrainz low, answers are kept in
+`~/.cache/musikrecommandation/` and later runs only fetch what is missing:
+
+- similar artists and album details: 30 days
+- popular albums of an artist: 14 days, so brand-new albums can show up late
+
+Your listening statistics and your Jellyfin library are always read fresh. Use
+`--refresh` to fetch everything again. The folder can be deleted at any time.
 
 ## Good to know
 

@@ -2,11 +2,13 @@
 
 import argparse
 import re
+import sqlite3
 import sys
 import tomllib
 from datetime import date
 from pathlib import Path
 
+from .cache import Cache, default_path
 from .clients import ApiError, Http, Jellyfin, ListenBrainz, MusicBrainz
 from .recommend import Library, discoveries, played_not_owned, rank_similar_artists
 
@@ -136,7 +138,17 @@ def parse_args(argv):
     parser.add_argument("--limit", type=_positive, default=10, help="albums per section (default: 10)")
     parser.add_argument("--output", type=Path, default=Path("recommendations.md"), help="Markdown file to write")
     parser.add_argument("--config", type=Path, default=Path("config.toml"), help="config file")
+    parser.add_argument("--refresh", action="store_true", help="fetch everything again instead of using the cache")
     return parser.parse_args(argv)
+
+
+def open_cache(refresh):
+    path = default_path()
+    try:
+        return Cache(path, refresh)
+    except (OSError, sqlite3.Error) as error:
+        print(f"Warning: continuing without the cache in {path}: {error}", file=sys.stderr)
+        return Cache()
 
 
 def main(argv=None):
@@ -144,9 +156,10 @@ def main(argv=None):
     try:
         config = load_config(args.config)
         http = Http(f"musikrecommandation/0.1.0 ( {config['musicbrainz']['contact']} )")
+        cache = open_cache(args.refresh)
         missing, new = collect(
-            ListenBrainz(http, **config["listenbrainz"]),
-            MusicBrainz(http),
+            ListenBrainz(http, **config["listenbrainz"], cache=cache),
+            MusicBrainz(http, cache),
             Jellyfin(http, **config["jellyfin"]),
             args.range,
             args.limit,
@@ -157,6 +170,8 @@ def main(argv=None):
         args.output.write_text(format_markdown(sections, args.range, date.today()), encoding="utf-8")
     except (ConfigError, ApiError, OSError) as error:
         sys.exit(f"Error: {error}")
+    except sqlite3.Error as error:
+        sys.exit(f"Error: problem with the cache: {error}\nYou can safely delete {default_path()}")
     except KeyboardInterrupt:
         sys.exit(130)
     print(f"\nSaved to {args.output}")

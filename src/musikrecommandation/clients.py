@@ -1,10 +1,12 @@
 """Small API clients for ListenBrainz, MusicBrainz and Jellyfin."""
 
 import time
+from dataclasses import asdict
 from urllib.parse import quote, urlsplit
 
 import requests
 
+from .cache import MISSING, Cache
 from .recommend import Album, OwnedAlbum
 
 LISTENBRAINZ = "https://api.listenbrainz.org"
@@ -15,10 +17,15 @@ SIMILARITY_ALGORITHM = (
 )
 
 TIMEOUT = 30
-MAX_ATTEMPTS = 4
+MAX_ATTEMPTS = 6
 MAX_WAIT = 60
 JELLYFIN_PAGE = 500
 MUSICBRAINZ_BATCH = 50
+
+# How many days answers are kept. Listening statistics and Jellyfin are never cached.
+SIMILAR_ARTISTS_DAYS = 30
+POPULAR_ALBUMS_DAYS = 14
+ALBUM_DETAILS_DAYS = 30
 
 
 class ApiError(Exception):
@@ -106,8 +113,9 @@ def _error_detail(response):
 
 
 class ListenBrainz:
-    def __init__(self, http, username, token):
+    def __init__(self, http, username, token, cache=None):
         self.http = http
+        self.cache = Cache() if cache is None else cache
         self.username = username
         self._auth = {"Authorization": f"Token {token}"}
 
@@ -132,31 +140,52 @@ class ListenBrainz:
         return data["payload"][key]
 
     def similar_artists(self, artist_mbid):
+        cached = self.cache.get("similar-artists", artist_mbid)
+        if cached is not MISSING:
+            return cached
         # The labs API is a separate host and needs no token, so none is sent.
-        return self.http.get(
+        artists = self.http.get(
             f"{LISTENBRAINZ_LABS}/similar-artists/json",
             params={"artist_mbids": artist_mbid, "algorithm": SIMILARITY_ALGORITHM},
             interval=1,
         ) or []
+        artists = [{key: a[key] for key in ("artist_mbid", "name", "score")} for a in artists]
+        self.cache.put("similar-artists", {artist_mbid: artists}, SIMILAR_ARTISTS_DAYS)
+        return artists
 
     def popular_release_groups(self, artist_mbid):
         """Release group MBIDs of an artist, most listened first."""
+        cached = self.cache.get("popular-albums", artist_mbid)
+        if cached is not MISSING:
+            return cached
         groups = self.http.get(
             f"{LISTENBRAINZ}/1/popularity/top-release-groups-for-artist/{artist_mbid}",
             headers=self._auth,
             interval=1,
         ) or []
         groups = sorted(groups, key=lambda g: g.get("total_listen_count") or 0, reverse=True)
-        return [g["release_group_mbid"] for g in groups if g.get("release_group_mbid")]
+        mbids = [g["release_group_mbid"] for g in groups if g.get("release_group_mbid")]
+        self.cache.put("popular-albums", {artist_mbid: mbids}, POPULAR_ALBUMS_DAYS)
+        return mbids
 
 
 class MusicBrainz:
-    def __init__(self, http):
+    def __init__(self, http, cache=None):
         self.http = http
+        self.cache = Cache() if cache is None else cache
 
     def albums(self, mbids):
-        """Look up release groups in batches. Returns {mbid: Album}."""
-        mbids = list(dict.fromkeys(mbids))
+        """Look up release groups. Returns {mbid: Album}, without those that were not found."""
+        wanted = {mbid: self.cache.get("album", mbid) for mbid in mbids}
+        found = {
+            mbid: Album(**{**data, "secondary_types": tuple(data["secondary_types"])})
+            for mbid, data in wanted.items()
+            if data is not MISSING and data is not None
+        }
+        found.update(self._fetch([mbid for mbid, data in wanted.items() if data is MISSING]))
+        return found
+
+    def _fetch(self, mbids):
         found = {}
         for start in range(0, len(mbids), MUSICBRAINZ_BATCH):
             batch = mbids[start : start + MUSICBRAINZ_BATCH]
@@ -177,6 +206,12 @@ class MusicBrainz:
                     primary_type=group.get("primary-type") or "",
                     secondary_types=tuple(group.get("secondary-types") or ()),
                 )
+            # Unknown albums are stored as None, so they are not looked up on every run.
+            self.cache.put(
+                "album",
+                {mbid: asdict(found[mbid]) if mbid in found else None for mbid in batch},
+                ALBUM_DETAILS_DAYS,
+            )
         return found
 
 
