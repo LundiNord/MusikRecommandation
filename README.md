@@ -29,7 +29,8 @@ A run takes around a minute because MetaBrainz allows one request per second.
 ## Good to know
 
 - An album counts as owned if its MusicBrainz release group ID matches, or if artist
-  and title match. Edition suffixes such as "(Deluxe Edition)" are ignored. If an artist
+  and title match. Edition suffixes such as "(Deluxe Edition)",
+  disc numbers and umlaut spellings (ö/oe) are ignored. If an artist
   has several albums with the same title, owning one hides the others.
 - Singles, live albums, compilations and remixes are left out, and so are albums that
   ListenBrainz could not link to MusicBrainz.

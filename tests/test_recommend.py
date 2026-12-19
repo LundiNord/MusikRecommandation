@@ -13,6 +13,8 @@ def album(mbid, title="Title", artist="Artist", kind="Album", secondary=()):
 @pytest.mark.parametrize("variant", [
     "Homogenic (Deluxe Edition)", "Homogenic [Remastered]", "homogenic",
     "Homogenic - 2011 Remaster", "Homogenic (20th Anniversary Edition) [Remastered]",
+    "Homogenic 25th Anniversary Edition", "Homogenic Deluxe Edition", "Homogenic (Legacy Edition)",
+    "Homogenic (Hi-Res Version)", "Homogenic [Disc 1]", "Homogenic CD 2",
 ])
 def test_editions_match(variant):
     assert normalise_title(variant) == normalise_title("Homogenic")
@@ -21,6 +23,7 @@ def test_editions_match(variant):
 @pytest.mark.parametrize("one, other", [
     ("1989 (Taylor's Version)", "1989"), ("( )", "[ ]"), ("Weezer (Blue)", "Weezer"),
     ("Remastered", "Deluxe"), ("IV", "V"), ("夜", "朝"),
+    ("Falco 3", "Falco"), ("Special Edition", "Special"), ("Album Version", "Album"),
 ])
 def test_different_albums_stay_different(one, other):
     assert normalise_title(one) != normalise_title(other)
@@ -30,6 +33,12 @@ def test_artist_spelling():
     assert normalise_artist("The Beatles") == normalise_artist("Beatles")
     assert normalise_artist("Björk") == normalise_artist("bjork")
     assert normalise_artist("Simon & Garfunkel") == normalise_artist("Simon and Garfunkel")
+
+
+def test_umlaut_spellings():
+    assert normalise_title("Görlitzer Park") == normalise_title("Goerlitzer Park")
+    assert normalise_title("Görlitzer Park") == normalise_title("Gorlitzer Park")
+    assert normalise_artist("MØ") == normalise_artist("Mo")
 
 
 def test_library_matches_by_id_or_name():

@@ -13,14 +13,21 @@ UNWANTED_SECONDARY_TYPES = {
 }
 
 _EDITION = (
-    r"(?:deluxe|expanded|remaster(?:ed)?|reissue|bonus|anniversary|special edition|"
-    r"limited edition|collector'?s edition|explicit)"
+    r"(?:deluxe|expanded|remaster(?:ed)?|reissue|bonus|anniversary|edition|explicit|hi-?res)"
 )
+# Without brackets or a dash, only strip wording that is clearly an edition name.
+_PLAIN_EDITION = (
+    r"(?:(?:\d+(?:st|nd|rd|th)\s+anniversary|deluxe|expanded|remastered|special|limited|"
+    r"collector'?s|legacy|premium)\s+)+(?:edition|version)"
+)
+_DISC = r"(?:disc|cd)\s*\d+"
 _EDITION_SUFFIX = re.compile(
-    rf"\s*(?:\([^()]*\b{_EDITION}\b[^()]*\)|\[[^\[\]]*\b{_EDITION}\b[^\[\]]*\]|"
-    rf"\s[-–—]\s[^-–—]*\b{_EDITION}\b[^-–—]*)\s*$",
+    rf"(?:\s*\([^()]*\b{_EDITION}\b[^()]*\)|\s*\[[^\[\]]*\b{_EDITION}\b[^\[\]]*\]|"
+    rf"\s+[-–—]\s[^-–—]*\b{_EDITION}\b[^-–—]*|"
+    rf"\s+{_PLAIN_EDITION}|\s*[(\[]{_DISC}[)\]]|\s+{_DISC})\s*$",
     re.IGNORECASE,
 )
+_LETTERS = str.maketrans({"ø": "o", "æ": "ae", "œ": "oe"})
 
 
 @dataclass(frozen=True)
@@ -67,7 +74,9 @@ class SimilarArtist:
 def normalise(text):
     """Reduce a name to lowercase letters and digits so spelling variants compare equal."""
     decomposed = unicodedata.normalize("NFKD", text).casefold().replace("&", " and ")
-    plain = "".join(char for char in decomposed if char.isalnum())
+    plain = "".join(char for char in decomposed if char.isalnum()).translate(_LETTERS)
+    # "Görlitzer" is also written "Goerlitzer" or "Gorlitzer"; reduce all three to the last.
+    plain = re.sub(r"([aou])e", r"\1", plain)
     # Titles such as "( )" have no letters at all; compare those as written.
     return plain or text.strip()
 
