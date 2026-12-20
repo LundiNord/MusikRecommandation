@@ -23,6 +23,7 @@ RANGES = (
 )
 SEED_ARTISTS = 10
 ALBUMS_PER_ARTIST = 8
+TICKED = re.compile(r"^\s*- \[[xX]\].*?\]\(https://musicbrainz\.org/release-group/([^)\s]+)\)", re.MULTILINE)
 
 
 class ConfigError(Exception):
@@ -109,7 +110,14 @@ def _escape(text):
     return re.sub(r"([\\`*_\[\]<>#|~])", r"\\\1", text)
 
 
-def format_markdown(sections, range_, today):
+def read_ticks(path):
+    """The MusicBrainz IDs of all albums ticked in an earlier result."""
+    if not path.is_file():
+        return set()
+    return set(TICKED.findall(path.read_text(encoding="utf-8", errors="replace")))
+
+
+def format_markdown(sections, range_, today, ticked=frozenset()):
     lines = ["# Album recommendations", "", f"{today.isoformat()}, based on: {range_}"]
     for heading, picks in sections:
         lines += ["", f"## {heading}", ""]
@@ -117,7 +125,7 @@ def format_markdown(sections, range_, today):
             album = pick.album
             year = f" ({album.year})" if album.year else ""
             lines.append(
-                f"- [ ] **{_escape(album.artist)}** - [{_escape(album.title)}]({album.url})"
+                f"- [{'x' if album.mbid in ticked else ' '}] **{_escape(album.artist)}** - [{_escape(album.title)}]({album.url})"
                 f"{year}: {_escape(pick.reason)}"
             )
         if not picks:
@@ -167,7 +175,9 @@ def main(argv=None):
         )
         sections = [("You play these but don't own them", missing), ("New discoveries", new)]
         print(format_terminal(sections))
-        args.output.write_text(format_markdown(sections, args.range, date.today()), encoding="utf-8")
+        # Read the ticks only now, in case some were added during the run.
+        markdown = format_markdown(sections, args.range, date.today(), read_ticks(args.output))
+        args.output.write_text(markdown, encoding="utf-8")
     except (ConfigError, ApiError, OSError) as error:
         sys.exit(f"Error: {error}")
     except sqlite3.Error as error:

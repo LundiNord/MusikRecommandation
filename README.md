@@ -24,6 +24,7 @@ uv run musikrecommandation --range year --limit 20 --output shopping.md
 ```
 
 The result is also saved to `recommendations.md`, which is overwritten on every run.
+Albums you ticked there stay ticked as long as they are still recommended.
 The first run takes around a minute because MetaBrainz allows one request per second.
 
 ## Cache

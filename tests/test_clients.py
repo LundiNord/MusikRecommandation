@@ -184,6 +184,8 @@ def test_whole_run(tmp_path, monkeypatch, capsys):
         return [url.rsplit("/", 1)[1] for url, _, _ in session.calls]
 
     first_run = list(session.calls)
+    markdown = markdown.replace("- [ ] **Fav**", "- [x] **Fav**")
+    output.write_text(markdown)  # requested_again() checks that the tick stays
     assert requested_again() == ["Items", "artists", "release-groups", "Items"]
     assert len(requested_again("--refresh")) == len(first_run)
 
@@ -192,6 +194,15 @@ def test_whole_run(tmp_path, monkeypatch, capsys):
         auth = headers.get("Authorization", "")
         assert ("lbtoken" in auth) == url.startswith("https://api.listenbrainz.org/")
         assert ("jfkey" in auth) == url.startswith("http://jelly/")
+
+
+def test_only_ticked_albums_are_read(tmp_path):
+    path = tmp_path / "list.md"
+    assert app.read_ticks(path) == set()
+    link = "https://musicbrainz.org/release-group/"
+    path.write_text(f"- [x] **A** - [One \\[1\\]]({link}a) (2000): 1 listen\n- [ ] **B** - [Two]({link}b)\n"
+                    f"- [X] **C** - [Three]({link}c)\n- [x] something else\n[x]({link}d)\n")
+    assert app.read_ticks(path) == {"a", "c"}
 
 
 def test_cache_expires_and_survives_a_restart(tmp_path):
