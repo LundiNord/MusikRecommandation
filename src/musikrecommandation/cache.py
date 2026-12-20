@@ -33,9 +33,9 @@ class Cache:
             )
             self.db.execute("DELETE FROM entries WHERE expires <= ?", (self.clock(),))
 
-    def get(self, kind, key):
+    def get(self, kind, key, despite_refresh=False):
         """Return the cached value, or MISSING. A cached value can be None or empty."""
-        if self.refresh and (kind, key) not in self._stored_this_run:
+        if self.refresh and not despite_refresh and (kind, key) not in self._stored_this_run:
             return MISSING
         row = self.db.execute(
             "SELECT value FROM entries WHERE kind = ? AND key = ? AND expires > ?",

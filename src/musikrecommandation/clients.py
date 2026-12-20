@@ -2,6 +2,7 @@
 
 import time
 from dataclasses import asdict
+from datetime import date
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -26,12 +27,14 @@ LISTENBRAINZ_PAGE = 1000
 RECORDINGS_BATCH = 50
 MUSICBRAINZ_BATCH = 50
 
-# How many days answers are kept. Anything about the user and Jellyfin is never cached.
+# How many days answers are kept. Jellyfin is never cached.
 SIMILAR_ARTISTS_DAYS = 30
 POPULAR_ALBUMS_DAYS = 14
 ALBUM_DETAILS_DAYS = 30
 TRACKLISTS_DAYS = 30
 RECORDINGS_DAYS = 30
+# Data about the user is always read fresh. The last answer is only used if that fails.
+LAST_ANSWER_DAYS = 90
 # Change this name when the fields of Album change, so old entries are fetched again.
 ALBUM_CACHE = "album-2"
 
@@ -107,7 +110,7 @@ def _decode(response, host):
         problem = Unavailable if status == 429 or status >= 500 else ApiError
         raise problem(f"{host} answered with HTTP {status}{_error_detail(response)}")
     if "Verifying your browser" in response.text[:1000]:
-        raise ApiError(
+        raise Unavailable(
             f"{host} answered with its browser verification page instead of data.\n"
             "It is blocking scripts right now. Wait a while and try again."
         )
@@ -126,18 +129,42 @@ def _error_detail(response):
 
 
 class ListenBrainz:
-    def __init__(self, http, username, token, cache=None):
+    def __init__(self, http, username, token, cache=None, log=lambda message: None):
         self.http = http
         self.cache = Cache() if cache is None else cache
+        self.log = log
         self.username = username
         self._auth = {"Authorization": f"Token {token}"}
 
     def top_artists(self, range_, count=100):
-        return self._stats("artists", "artists", range_, count)
+        return self._or_last_answer(
+            f"top artists ({range_})", lambda: self._stats("artists", "artists", range_, count)
+        )
 
     def top_release_groups(self, range_):
         """All albums played in that period."""
-        return self._stats("release-groups", "release_groups", range_)
+        return self._or_last_answer(
+            f"played albums ({range_})", lambda: self._stats("release-groups", "release_groups", range_)
+        )
+
+    def _or_last_answer(self, name, read):
+        """ListenBrainz often blocks requests for data about a user, so keep the last good answer."""
+        key = f"{self.username}/{name}"
+        try:
+            data = read()
+        except Unavailable as error:
+            last = self.cache.get("last-answer", key, despite_refresh=True)
+            if last is MISSING:
+                raise
+            self.log(
+                f"  Warning: {str(error).splitlines()[0]}\n"
+                f"  Using your {name} from {last['date']} instead."
+            )
+            return last["data"]
+        self.cache.put(
+            "last-answer", {key: {"date": date.today().isoformat(), "data": data}}, LAST_ANSWER_DAYS
+        )
+        return data
 
     def _stats(self, path, key, range_, limit=None):
         """The first entries of a statistic, or all of them without a limit."""
@@ -161,17 +188,23 @@ class ListenBrainz:
 
     def fresh_releases(self, days=90):
         """Releases of the last days by artists the user listens to."""
-        data = self._get_user(
-            f"user/{self._quoted_name}/fresh_releases", {"days": days, "future": "false"}
-        )
-        return data["payload"]["releases"] if data else []
+        def read():
+            data = self._get_user(
+                f"user/{self._quoted_name}/fresh_releases", {"days": days, "future": "false"}
+            )
+            return data["payload"]["releases"] if data else []
+
+        return self._or_last_answer("new releases", read)
 
     def recommended_recordings(self, count=200):
         """Songs picked for the user, as {recording MBID: score}. Empty if there are none yet."""
-        data = self._get_user(
-            f"cf/recommendation/user/{self._quoted_name}/recording", {"count": count}
-        )
-        return {r["recording_mbid"]: r["score"] for r in data["payload"]["mbids"]} if data else {}
+        def read():
+            data = self._get_user(
+                f"cf/recommendation/user/{self._quoted_name}/recording", {"count": count}
+            )
+            return {r["recording_mbid"]: r["score"] for r in data["payload"]["mbids"]} if data else {}
+
+        return self._or_last_answer("recommended songs", read)
 
     def albums_of_recordings(self, mbids):
         """Returns {recording MBID: release group MBID}, without those that were not found."""

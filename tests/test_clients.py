@@ -1,5 +1,6 @@
 import json
 import re
+from datetime import date
 
 import pytest
 import requests
@@ -318,6 +319,35 @@ def test_run_without_musicbrainz(tmp_path, run, capsys):
     run.broken.clear()
     run(output)
     assert titles(output)[0] == ["Want \\[It\\]"]
+
+
+@pytest.mark.parametrize("options", [[], ["--refresh"]])
+def test_last_answers_are_used_while_listenbrainz_blocks(tmp_path, run, capsys, options):
+    output = tmp_path / "out.md"
+    run(output)
+    before = output.read_text()
+    run.broken.add("/user/me/")
+    capsys.readouterr()
+    run(output, *options)
+    assert output.read_text() == before
+    warnings = capsys.readouterr().err
+    for name in ("top artists (month)", "played albums (month)", "new releases", "recommended songs"):
+        assert f"Using your {name} from {date.today().isoformat()} instead." in warnings
+    # Nothing is known about another period yet, and one period must not pass for another.
+    with pytest.raises(SystemExit, match="HTTP 500"):
+        run(output, "--range", "year")
+
+
+def test_browser_check_uses_the_last_answer_of_the_same_user():
+    def page():
+        return reply("<!DOCTYPE html><title>Verifying your browser</title>")
+
+    cache = Cache()
+    http = make_http([reply({"payload": {"artists": ["a"]}}), page(), page()])
+    assert ListenBrainz(http, "me", "secret", cache).top_artists("month") == ["a"]
+    assert ListenBrainz(http, "me", "secret", cache).top_artists("month") == ["a"]
+    with pytest.raises(ApiError, match="browser verification"):
+        ListenBrainz(http, "you", "secret", cache).top_artists("month")
 
 
 def test_rejected_albums_stay_away(tmp_path, run):

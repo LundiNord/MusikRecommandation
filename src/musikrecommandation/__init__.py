@@ -275,7 +275,7 @@ def main(argv=None):
             return
         http = Http(f"musikrecommandation/0.1.0 ( {config['musicbrainz']['contact']} )")
         cache = open_cache(args.refresh)
-        listenbrainz = ListenBrainz(http, **config["listenbrainz"], cache=cache)
+        listenbrainz = ListenBrainz(http, **config["listenbrainz"], cache=cache, log=log)
         sections = collect(
             listenbrainz,
             MusicBrainz(http, cache, fallback=listenbrainz.album_details, log=log),

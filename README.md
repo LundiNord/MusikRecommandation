@@ -58,7 +58,8 @@ To keep the load on MetaBrainz low, answers are kept in
 - popular albums of an artist: 14 days, so brand-new albums can show up late
 
 Your listening statistics, new releases, recommended songs and your Jellyfin library
-are always read fresh. Use `--refresh` to fetch everything again. The folder can be
+are always read fresh. If ListenBrainz does not answer, the script uses its last answer
+about you, kept for up to 90 days, and tells you how old it is. Use `--refresh` to fetch everything again. The folder can be
 deleted at any time; rejected albums are stored elsewhere and are kept.
 
 ## Good to know
@@ -72,13 +73,14 @@ deleted at any time; rejected albums are stored elsewhere and are kept.
   includes "The Fame".
 - Singles, live albums, compilations, remixes and bootlegs are left out, and so are
   albums that ListenBrainz could not link to MusicBrainz.
-- ListenBrainz sometimes answers scripts with a "Verifying your browser" page. The
-  script then stops with a message. Try again later.
+- ListenBrainz sometimes answers scripts with a "Verifying your browser" page, mostly
+  for data about you. The script then uses the last answer it got. It only stops if there
+  is none yet, for example the first time you choose a listening period. Try again later.
 - If MusicBrainz is down or busy, album details come from ListenBrainz instead. It does
   not know which albums are live, compilations, bootlegs or part of another album you
   own, so some of these may show up. The script warns you when that happens.
-- If only the new releases or the recommended songs cannot be read, that list stays
-  empty and the script continues with a warning.
+- If the new releases or the recommended songs cannot be read and there is no earlier
+  answer, that list stays empty and the script continues with a warning.
 
 ## Tests
 
