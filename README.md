@@ -20,10 +20,19 @@ API client, so the script does not run without one.
 
 ```sh
 uv run musikrecommandation
+```
+
+This opens a small menu for the listening period, the number of albums, the cache and
+the output file. Choose with the arrow keys, start with Enter, quit with Esc.
+
+With any option on the command line, the menu is skipped, for example in scripts:
+
+```sh
 uv run musikrecommandation --range year --limit 20 --output shopping.md
 ```
 
-The result is also saved to `recommendations.md`, which is overwritten on every run.
+The result is also saved to `recommendations.md` unless you choose another file. The
+file is overwritten on every run.
 Albums you ticked there stay ticked as long as they are still recommended.
 The first run takes around a minute because MetaBrainz allows one request per second.
 

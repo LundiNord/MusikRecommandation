@@ -159,10 +159,32 @@ def open_cache(refresh):
         return Cache()
 
 
+def in_terminal():
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def choose_options(args):
+    """Show the menu, which changes args. Returns False if the user quit."""
+    try:
+        import curses
+        from . import menu
+    except ImportError:  # Python on Windows comes without curses.
+        print("The menu is not available here, using the default options.", file=sys.stderr)
+        return True
+    try:
+        return menu.choose(args)
+    except curses.error as error:
+        print(f"Cannot show the menu ({error}), using the default options.", file=sys.stderr)
+        return True
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
     args = parse_args(argv)
     try:
         config = load_config(args.config)
+        if not argv and in_terminal() and not choose_options(args):
+            return
         http = Http(f"musikrecommandation/0.1.0 ( {config['musicbrainz']['contact']} )")
         cache = open_cache(args.refresh)
         missing, new = collect(
