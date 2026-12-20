@@ -135,11 +135,13 @@ def test_familiar_artists_take_turns():
 
 
 def test_new_releases_start_with_the_favourite_artists():
-    def release(mbid, confidence, kind="Album"):
+    def release(mbid, confidence, kind="Album", secondary=None):
         return {"release_group_mbid": mbid, "release_group_primary_type": kind,
+                "release_group_secondary_type": secondary,
                 "release_date": "2026-12-01", "confidence": confidence}
 
-    releases = [release("rare", 1), release("often", 90), release("single", 99, "Single"), release(None, 5)]
+    releases = [release("rare", 1), release("often", 90), release("single", 99, "Single"),
+                release("live", 99, secondary="Live"), release(None, 5)]
     assert new_release_candidates(releases) == [
         ("often", "released 2026-12-01"), ("rare", "released 2026-12-01")]
 

@@ -6,7 +6,9 @@ import requests
 
 import musikrecommandation as app
 from musikrecommandation.cache import DAY, MISSING, Cache
-from musikrecommandation.clients import MAX_ATTEMPTS, ApiError, Http, Jellyfin, ListenBrainz, MusicBrainz
+from musikrecommandation.clients import (
+    ALBUM_CACHE, MAX_ATTEMPTS, ApiError, Http, Jellyfin, ListenBrainz, MusicBrainz,
+)
 from musikrecommandation.recommend import Album, OwnedAlbum
 
 
@@ -84,6 +86,32 @@ def test_albums_of_recordings_are_cached():
     assert client.albums_of_recordings(["a", "b", "c"]) == {"a": "rg"}
     assert client.albums_of_recordings(["a", "b", "c", "d"]) == {"a": "rg", "d": "other"}
     assert [params["recording_mbids"] for _, params, _ in http.session.calls] == ["a,b,c", "d"]
+
+
+def test_listenbrainz_stands_in_while_musicbrainz_is_busy():
+    def server(url, params):
+        if "musicbrainz.org" in url:
+            return reply({}, 503)
+        return reply({"a": {"artist": {"name": "Pur"}, "release_group": {
+            "name": "Abenteuerland", "date": "1995-09-01", "type": "Album"}}, "b": {}})
+
+    http, cache, warnings = make_http(server), Cache(), []
+    client = MusicBrainz(http, cache, ListenBrainz(http, "me", "secret").album_details, warnings.append)
+    expected = {"a": Album("a", "Abenteuerland", "Pur", "1995", "Album")}
+    assert client.albums(["a", "b"]) == expected
+    asked = len([url for url, _, _ in http.session.calls if "musicbrainz.org" in url])
+    # MusicBrainz is left alone for the rest of the run, and the user is told once.
+    assert client.albums(["a", "b"]) == expected and client.tracklists(expected["a"]) == []
+    assert len([url for url, _, _ in http.session.calls if "musicbrainz.org" in url]) == asked
+    assert len(warnings) == 1
+    # Less precise details must not stay in the cache.
+    assert cache.get(ALBUM_CACHE, "a") is MISSING and cache.get("tracklists", "a") is MISSING
+
+
+def test_fallback_is_not_used_for_refused_requests():
+    client = MusicBrainz(make_http([reply({}, 400)]), fallback=lambda mbids: {})
+    with pytest.raises(ApiError, match="400"):
+        client.albums(["a"])
 
 
 def test_rate_limit_waits_and_retries():
@@ -171,6 +199,12 @@ def run(tmp_path, monkeypatch):
         return {"id": mbid, "title": title, "primary-type": "Album", "first-release-date": "1999-01-01",
                 "artist-credit": [{"name": artist}]}
 
+    groups = [
+        group("have", "Have It", "Fav"), group("want", "Want [It]", "Fav"),
+        group("inner", "Inner", "Fav"), group("fresh", "Fresh", "Fav"), group("more", "More", "Fav"),
+        group("song", "Song Album", "Other"),
+        group("minor", "Minor", "New"), group("hit", "Hit", "New")]
+
     def server(url, params):
         if any(part in url for part in broken):
             return reply({}, 500)
@@ -199,17 +233,17 @@ def run(tmp_path, monkeypatch):
         if url.endswith("/metadata/recording/"):
             return reply({"s1": {"release": {"release_group_mbid": "fresh"}},
                           "s2": {"release": {"release_group_mbid": "song"}}})
+        if url.endswith("/metadata/release_group/"):
+            return reply({g["id"]: {
+                "artist": {"name": g["artist-credit"][0]["name"]},
+                "release_group": {"name": g["title"], "date": g["first-release-date"], "type": "Album"},
+            } for g in groups if g["id"] in params["release_group_mbids"].split(",")})
         if url.endswith("/top-release-groups-for-artist/fav"):
             return reply([{"release_group_mbid": mbid, "total_listen_count": 1} for mbid in ("have", "want", "more")])
         if url.endswith("/top-release-groups-for-artist/new"):
             return reply([{"release_group_mbid": "minor", "total_listen_count": 1},
                           {"release_group_mbid": "hit", "total_listen_count": 8}])
         assert url == "https://musicbrainz.org/ws/2/release-group"
-        groups = [
-            group("have", "Have It", "Fav"), group("want", "Want [It]", "Fav"),
-            group("inner", "Inner", "Fav"), group("fresh", "Fresh", "Fav"), group("more", "More", "Fav"),
-            group("song", "Song Album", "Other"),
-            group("minor", "Minor", "New"), group("hit", "Hit", "New")]
         return reply({"release-groups": [g for g in groups if g["id"] in params["query"]]})
 
     session = FakeSession(server)
@@ -272,6 +306,18 @@ def test_extra_lists_may_fail(tmp_path, run, capsys, broken, empty):
     assert "Warning: leaving this list empty" in capsys.readouterr().err
     found = titles(tmp_path / "out.md")
     assert found[empty] == [] and found[0] and found[2] and found[4] == ["Hit"]
+
+
+def test_run_without_musicbrainz(tmp_path, run, capsys):
+    output = tmp_path / "out.md"
+    run.broken.add("musicbrainz.org")
+    run(output)
+    assert capsys.readouterr().err.count("Using album details from ListenBrainz") == 1
+    # "Inner" is part of "Have It", which only MusicBrainz knows.
+    assert titles(output) == [["Inner", "Want \\[It\\]"], ["Fresh"], ["More"], ["Song Album"], ["Hit"]]
+    run.broken.clear()
+    run(output)
+    assert titles(output)[0] == ["Want \\[It\\]"]
 
 
 def test_rejected_albums_stay_away(tmp_path, run):

@@ -19,6 +19,8 @@ SIMILARITY_ALGORITHM = (
 TIMEOUT = 30
 MAX_ATTEMPTS = 6
 MAX_WAIT = 60
+# Give up on MusicBrainz sooner, as ListenBrainz can stand in for it.
+ATTEMPTS_WITH_FALLBACK = 4
 JELLYFIN_PAGE = 500
 LISTENBRAINZ_PAGE = 1000
 RECORDINGS_BATCH = 50
@@ -38,6 +40,10 @@ class ApiError(Exception):
     """A problem worth showing to the user as a plain message."""
 
 
+class Unavailable(ApiError):
+    """The server is down, busy or out of reach, so the request itself may be fine."""
+
+
 class Http:
     """GET JSON, with an optional minimum interval between requests to the same host."""
 
@@ -48,10 +54,10 @@ class Http:
         self.clock = clock
         self._last_request = {}
 
-    def get(self, url, params=None, headers=None, interval=0.0):
+    def get(self, url, params=None, headers=None, interval=0.0, attempts=MAX_ATTEMPTS):
         """Return the decoded JSON, or None for 204 No Content."""
         host = urlsplit(url).netloc
-        for attempt in range(1, MAX_ATTEMPTS + 1):
+        for attempt in range(1, attempts + 1):
             self._throttle(host, interval)
             try:
                 response = self.session.get(
@@ -65,9 +71,9 @@ class Http:
                     timeout=TIMEOUT,
                 )
             except requests.RequestException as error:
-                raise ApiError(f"Could not reach {host}: {error}") from error
+                raise Unavailable(f"Could not reach {host}: {error}") from error
             # MusicBrainz signals rate limiting with 503 instead of 429.
-            if response.status_code in (429, 503) and attempt < MAX_ATTEMPTS:
+            if response.status_code in (429, 503) and attempt < attempts:
                 self.sleep(_retry_delay(response, attempt))
                 continue
             return _decode(response, host)
@@ -98,7 +104,8 @@ def _decode(response, host):
     if status in (401, 403):
         raise ApiError(f"{host} refused the request (HTTP {status}). Check the token or API key.")
     if status >= 400:
-        raise ApiError(f"{host} answered with HTTP {status}{_error_detail(response)}")
+        problem = Unavailable if status == 429 or status >= 500 else ApiError
+        raise problem(f"{host} answered with HTTP {status}{_error_detail(response)}")
     if "Verifying your browser" in response.text[:1000]:
         raise ApiError(
             f"{host} answered with its browser verification page instead of data.\n"
@@ -183,6 +190,26 @@ class ListenBrainz:
             albums.update(found)
         return {mbid: album for mbid, album in albums.items() if album}
 
+    def album_details(self, mbids):
+        """Like MusicBrainz.albums(), but cannot tell live albums, compilations or bootlegs apart."""
+        found = {}
+        for start in range(0, len(mbids), MUSICBRAINZ_BATCH):
+            batch = mbids[start : start + MUSICBRAINZ_BATCH]
+            data = self._get_user(
+                "metadata/release_group/", {"release_group_mbids": ",".join(batch), "inc": "artist"}
+            ) or {}
+            for mbid, entry in data.items():
+                group = entry.get("release_group") or {}
+                if group.get("name"):
+                    found[mbid] = Album(
+                        mbid=mbid,
+                        title=group["name"],
+                        artist=(entry.get("artist") or {}).get("name") or "",
+                        year=(group.get("date") or "")[:4],
+                        primary_type=group.get("type") or "",
+                    )
+        return found
+
     @property
     def _quoted_name(self):
         return quote(self.username, safe="")
@@ -221,9 +248,33 @@ class ListenBrainz:
 
 
 class MusicBrainz:
-    def __init__(self, http, cache=None):
+    """fallback: used like albums() while MusicBrainz is unavailable. Its answers are not cached."""
+
+    def __init__(self, http, cache=None, fallback=None, log=lambda message: None):
         self.http = http
         self.cache = Cache() if cache is None else cache
+        self.fallback = fallback
+        self.log = log
+        self._problem = None
+
+    def _get(self, path, params):
+        """Once MusicBrainz is unavailable, it is not asked again in this run."""
+        if self._problem:
+            raise self._problem
+        try:
+            return self.http.get(
+                f"{MUSICBRAINZ}/{path}", params=params, interval=1,
+                attempts=ATTEMPTS_WITH_FALLBACK if self.fallback else MAX_ATTEMPTS,
+            )
+        except Unavailable as error:
+            if self.fallback:
+                self._problem = error
+                self.log(
+                    f"  Warning: {error}\n"
+                    "  Using album details from ListenBrainz instead. Live albums, compilations and\n"
+                    "  albums that are part of another one you own may show up this time."
+                )
+            raise
 
     def albums(self, mbids):
         """Look up release groups. Returns {mbid: Album}, without those that were not found."""
@@ -240,11 +291,16 @@ class MusicBrainz:
         found = {}
         for start in range(0, len(mbids), MUSICBRAINZ_BATCH):
             batch = mbids[start : start + MUSICBRAINZ_BATCH]
-            data = self.http.get(
-                f"{MUSICBRAINZ}/release-group",
-                params={"query": f"rgid:({' OR '.join(batch)})", "fmt": "json", "limit": 100},
-                interval=1,
-            )
+            try:
+                data = self._get(
+                    "release-group",
+                    {"query": f"rgid:({' OR '.join(batch)})", "fmt": "json", "limit": 100},
+                )
+            except Unavailable:
+                if not self.fallback:
+                    raise
+                found.update(self.fallback(batch))
+                continue
             for group in (data or {}).get("release-groups", []):
                 found[group["id"]] = Album(
                     mbid=group["id"],
@@ -271,14 +327,18 @@ class MusicBrainz:
         cached = self.cache.get("tracklists", album.mbid)
         if cached is not MISSING:
             return cached
-        data = self.http.get(
-            f"{MUSICBRAINZ}/release",
-            params={
-                "release-group": album.mbid, "status": "official",
-                "inc": "recordings", "fmt": "json", "limit": 100,
-            },
-            interval=1,
-        )
+        try:
+            data = self._get(
+                "release",
+                {
+                    "release-group": album.mbid, "status": "official",
+                    "inc": "recordings", "fmt": "json", "limit": 100,
+                },
+            )
+        except Unavailable:
+            if not self.fallback:
+                raise
+            return []
         versions = {
             tuple(
                 track["title"]

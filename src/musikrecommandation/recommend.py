@@ -207,8 +207,10 @@ def new_release_candidates(releases):
     return [
         (release["release_group_mbid"], f"released {release['release_date']}")
         for release in sorted(releases, key=lambda r: r.get("confidence") or 0, reverse=True)
-        # Most entries are singles, so do not even look those up.
-        if release.get("release_group_mbid") and release.get("release_group_primary_type") in WANTED_TYPES
+        # Most entries are singles or live recordings, so do not even look those up.
+        if release.get("release_group_mbid")
+        and release.get("release_group_primary_type") in WANTED_TYPES
+        and release.get("release_group_secondary_type") not in UNWANTED_SECONDARY_TYPES
     ]
 
 

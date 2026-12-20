@@ -262,6 +262,10 @@ def choose_options(args):
         return True
 
 
+def log(message):
+    print(message, file=sys.stderr)
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     args = parse_args(argv)
@@ -271,14 +275,15 @@ def main(argv=None):
             return
         http = Http(f"musikrecommandation/0.1.0 ( {config['musicbrainz']['contact']} )")
         cache = open_cache(args.refresh)
+        listenbrainz = ListenBrainz(http, **config["listenbrainz"], cache=cache)
         sections = collect(
-            ListenBrainz(http, **config["listenbrainz"], cache=cache),
-            MusicBrainz(http, cache),
+            listenbrainz,
+            MusicBrainz(http, cache, fallback=listenbrainz.album_details, log=log),
             Jellyfin(http, **config["jellyfin"]),
             args.range,
             args.limit,
             remember_rejected(args.output),
-            log=lambda message: print(message, file=sys.stderr),
+            log=log,
         )
         # Read the marks again, in case some were added during the run.
         rejected = remember_rejected(args.output)
