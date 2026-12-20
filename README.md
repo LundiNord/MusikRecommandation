@@ -1,10 +1,17 @@
 # musikrecommandation
 
 Recommends albums to buy from your recent ListenBrainz listening and leaves out
-everything that is already in Jellyfin. It prints two lists:
+everything that is already in Jellyfin. It prints five lists:
 
 - **You play these but don't own them**: your most played albums missing from Jellyfin
-- **New discoveries**: popular albums by artists similar to your top artists
+- **New releases**: albums of the last 90 days by artists you listen to, starting with
+  those you play most
+- **More from your artists**: popular albums you have not played by your top 25 artists
+- **Picked by ListenBrainz**: albums with songs that ListenBrainz recommends to you,
+  based on people with similar taste
+- **New discoveries**: popular albums by artists similar to your top 25 artists
+
+An album only appears in the first list that picks it.
 
 ## Setup
 
@@ -34,18 +41,25 @@ uv run musikrecommandation --range year --limit 20 --output shopping.md
 The result is also saved to `recommendations.md` unless you choose another file. The
 file is overwritten on every run.
 Albums you ticked there stay ticked as long as they are still recommended.
-The first run takes around a minute because MetaBrainz allows one request per second.
+The first run takes a few minutes because MetaBrainz allows one request per second.
+
+### Rejecting albums
+
+Change `[ ]` to `[-]` in the result to never see an album again. The next run remembers
+it in `~/.local/share/musikrecommandation/rejected.md` and fills its place with another
+one. To undo this, delete its line there.
 
 ## Cache
 
 To keep the load on MetaBrainz low, answers are kept in
 `~/.cache/musikrecommandation/` and later runs only fetch what is missing:
 
-- similar artists, album details and track lists: 30 days
+- similar artists, album details, track lists and the albums of recommended songs: 30 days
 - popular albums of an artist: 14 days, so brand-new albums can show up late
 
-Your listening statistics and your Jellyfin library are always read fresh. Use
-`--refresh` to fetch everything again. The folder can be deleted at any time.
+Your listening statistics, new releases, recommended songs and your Jellyfin library
+are always read fresh. Use `--refresh` to fetch everything again. The folder can be
+deleted at any time; rejected albums are stored elsewhere and are kept.
 
 ## Good to know
 
@@ -60,6 +74,8 @@ Your listening statistics and your Jellyfin library are always read fresh. Use
   albums that ListenBrainz could not link to MusicBrainz.
 - ListenBrainz sometimes answers scripts with a "Verifying your browser" page. The
   script then stops with a message. Try again later.
+- If only the new releases or the recommended songs cannot be read, that list stays
+  empty and the script continues with a warning.
 
 ## Tests
 

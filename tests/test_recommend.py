@@ -1,8 +1,9 @@
 import pytest
 
 from musikrecommandation.recommend import (
-    Album, Library, OwnedAlbum, discoveries, normalise_artist, normalise_title, normalise_track,
-    played_not_owned, rank_similar_artists,
+    Album, Library, OwnedAlbum, discoveries, familiar_candidates, new_release_candidates,
+    normalise_artist, normalise_title, normalise_track, pick_albums, played_candidates,
+    rank_similar_artists, recommended_song_candidates,
 )
 
 
@@ -78,7 +79,11 @@ def test_library_finds_albums_inside_other_albums():
     assert set(asked) == {"Lady Gaga"}
 
 
-def test_played_not_owned_filters_and_sorts():
+def lookup_in(details):
+    return lambda mbids: {mbid: details[mbid] for mbid in mbids if mbid in details}
+
+
+def test_played_albums_are_filtered_and_sorted():
     played = [
         {"release_group_mbid": "few", "listen_count": 1},
         {"release_group_mbid": "many", "listen_count": 9},
@@ -92,15 +97,63 @@ def test_played_not_owned_filters_and_sorts():
         "single": album("single", "Single", kind="Single"),
         "live": album("live", "Live", secondary=("Live",)),
     }
-    picks = played_not_owned(played, details, Library([OwnedAlbum("Owned", ("Artist",))]), 10)
+    library = Library([OwnedAlbum("Owned", ("Artist",))])
+    picks = pick_albums(played_candidates(played), lookup_in(details), library, set(), 10)
     assert [(p.album.mbid, p.reason) for p in picks] == [("many", "9 listens"), ("few", "1 listen")]
-    assert len(played_not_owned(played, details, Library([]), 1)) == 1
 
 
-def test_similar_artists_are_weighted_by_listens():
+def test_pick_stops_looking_up_when_the_list_is_full():
+    asked = []
+
+    def lookup(mbids):
+        asked.append(len(mbids))
+        return {mbid: album(mbid, mbid) for mbid in mbids}
+
+    candidates = [(f"rg{n}", "") for n in range(120)]
+    assert len(pick_albums(candidates, lookup, Library([]), set(), 3)) == 3
+    assert asked == [50]
+    assert len(pick_albums(candidates, lookup, Library([]), set(), 110)) == 110
+    assert asked == [50, 50, 50, 20]
+
+
+def test_pick_skips_and_never_repeats():
+    details = {mbid: album(mbid, mbid) for mbid in "abc"}
+    candidates = [("a", "1"), ("b", "2"), ("b", "3"), ("c", "4"), ("unknown", "5")]
+    picks = pick_albums(candidates, lookup_in(details), Library([]), {"a"}, 10)
+    assert [(p.album.mbid, p.reason) for p in picks] == [("b", "2"), ("c", "4")]
+
+
+def test_familiar_artists_take_turns():
+    artists = [
+        {"artist_mbid": "x", "artist_name": "X", "listen_count": 5},
+        {"artist_mbid": "y", "artist_name": "Y", "listen_count": 1},
+        {"artist_mbid": "z", "artist_name": "Z", "listen_count": 1},
+    ]
+    found = familiar_candidates(artists, {"x": ["x1", "x2", "x3"], "y": ["y1"]})
+    assert [mbid for mbid, _ in found] == ["x1", "y1", "x2", "x3"]
+    assert [reason for _, reason in found[:2]] == ["you play X (5 listens)", "you play Y (1 listen)"]
+
+
+def test_new_releases_start_with_the_favourite_artists():
+    def release(mbid, confidence, kind="Album"):
+        return {"release_group_mbid": mbid, "release_group_primary_type": kind,
+                "release_date": "2026-12-01", "confidence": confidence}
+
+    releases = [release("rare", 1), release("often", 90), release("single", 99, "Single"), release(None, 5)]
+    assert new_release_candidates(releases) == [
+        ("often", "released 2026-12-01"), ("rare", "released 2026-12-01")]
+
+
+def test_recommended_songs_are_grouped_by_album():
+    scores = {"s1": 0.9, "s2": 0.5, "s3": 0.6, "unmapped": 1}
+    assert recommended_song_candidates(scores, {"s1": "a", "s2": "b", "s3": "b"}) == [
+        ("b", "has 2 songs recommended to you"), ("a", "has 1 song recommended to you")]
+
+
+def test_similar_artists_are_weighted_by_the_square_root_of_listens():
     seeds = [
-        {"artist_mbid": "a", "artist_name": "A", "listen_count": 75},
-        {"artist_mbid": "b", "artist_name": "B", "listen_count": 25},
+        {"artist_mbid": "a", "artist_name": "A", "listen_count": 900},
+        {"artist_mbid": "b", "artist_name": "B", "listen_count": 100},
     ]
     similar = {
         "a": [{"artist_mbid": "x", "name": "X", "score": 1000},

@@ -1,4 +1,5 @@
 import json
+import re
 
 import pytest
 import requests
@@ -11,8 +12,9 @@ from musikrecommandation.recommend import Album, OwnedAlbum
 
 @pytest.fixture(autouse=True)
 def cache_folder(tmp_path, monkeypatch):
-    """Keep the tests away from the real cache."""
+    """Keep the tests away from the real cache and the real list of rejected albums."""
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     return tmp_path / "cache"
 
 
@@ -51,6 +53,37 @@ def test_browser_check_is_reported_and_not_retried():
 def test_missing_statistics_suggest_another_range():
     with pytest.raises(ApiError, match="--range year"):
         ListenBrainz(make_http([reply("", 204)]), "me", "secret").top_artists("month")
+
+
+def test_all_played_albums_are_read_page_by_page():
+    def page(*names):
+        return reply({"payload": {"release_groups": list(names), "total_release_group_count": 3}})
+
+    http = make_http([page("a", "b"), page("c")])
+    assert ListenBrainz(http, "me", "secret").top_release_groups("month") == ["a", "b", "c"]
+    assert [params["offset"] for _, params, _ in http.session.calls] == [0, 2]
+    # A wrong total must not lead to endless requests.
+    assert ListenBrainz(make_http([page("a"), page()]), "me", "secret").top_release_groups("month") == ["a"]
+
+
+def test_only_the_top_artists_are_read():
+    http = make_http([reply({"payload": {"artists": ["a"] * 100, "total_artist_count": 700}})])
+    assert len(ListenBrainz(http, "me", "secret").top_artists("month")) == 100
+
+
+def test_no_recommended_songs_yet():
+    assert ListenBrainz(make_http([reply("", 204)]), "me", "secret").recommended_recordings() == {}
+
+
+def test_albums_of_recordings_are_cached():
+    http = make_http([
+        reply({"a": {"release": {"release_group_mbid": "rg"}}, "b": {"release": {}}}),
+        reply({"d": {"release": {"release_group_mbid": "other"}}}),
+    ])
+    client = ListenBrainz(http, "me", "secret")
+    assert client.albums_of_recordings(["a", "b", "c"]) == {"a": "rg"}
+    assert client.albums_of_recordings(["a", "b", "c", "d"]) == {"a": "rg", "d": "other"}
+    assert [params["recording_mbids"] for _, params, _ in http.session.calls] == ["a,b,c", "d"]
 
 
 def test_rate_limit_waits_and_retries():
@@ -129,12 +162,18 @@ def test_config_names_missing_settings(tmp_path):
     assert "username" not in str(error.value)
 
 
-def test_whole_run(tmp_path, monkeypatch, capsys):
+@pytest.fixture
+def run(tmp_path, monkeypatch):
+    """Runs the script against a fake server. broken: parts of addresses that answer with an error."""
+    broken = set()
+
     def group(mbid, title, artist):
         return {"id": mbid, "title": title, "primary-type": "Album", "first-release-date": "1999-01-01",
                 "artist-credit": [{"name": artist}]}
 
     def server(url, params):
+        if any(part in url for part in broken):
+            return reply({}, 500)
         if url == "http://jelly/Items" and params.get("ParentId") == "1":
             return reply({"Items": [{"Name": "Inner Song"}, {"Name": "Bonus"}], "TotalRecordCount": 2})
         if url == "http://jelly/Items":
@@ -150,14 +189,28 @@ def test_whole_run(tmp_path, monkeypatch, capsys):
                 {"release_group_mbid": "inner", "listen_count": 4}]}})
         if "similar-artists" in url:
             return reply([{"artist_mbid": "new", "name": "New", "score": 5}])
+        if url.endswith("/user/me/fresh_releases"):
+            return reply({"payload": {"releases": [
+                {"release_group_mbid": mbid, "release_group_primary_type": "Album",
+                 "release_date": "2026-12-01", "confidence": 1} for mbid in ("want", "fresh")]}})
+        if url.endswith("/cf/recommendation/user/me/recording"):
+            return reply({"payload": {"mbids": [
+                {"recording_mbid": "s1", "score": 0.9}, {"recording_mbid": "s2", "score": 0.8}]}})
+        if url.endswith("/metadata/recording/"):
+            return reply({"s1": {"release": {"release_group_mbid": "fresh"}},
+                          "s2": {"release": {"release_group_mbid": "song"}}})
+        if url.endswith("/top-release-groups-for-artist/fav"):
+            return reply([{"release_group_mbid": mbid, "total_listen_count": 1} for mbid in ("have", "want", "more")])
         if url.endswith("/top-release-groups-for-artist/new"):
             return reply([{"release_group_mbid": "minor", "total_listen_count": 1},
                           {"release_group_mbid": "hit", "total_listen_count": 8}])
         assert url == "https://musicbrainz.org/ws/2/release-group"
-        return reply({"release-groups": [
+        groups = [
             group("have", "Have It", "Fav"), group("want", "Want [It]", "Fav"),
-            group("inner", "Inner", "Fav"),
-            group("minor", "Minor", "New"), group("hit", "Hit", "New")]})
+            group("inner", "Inner", "Fav"), group("fresh", "Fresh", "Fav"), group("more", "More", "Fav"),
+            group("song", "Song Album", "Other"),
+            group("minor", "Minor", "New"), group("hit", "Hit", "New")]
+        return reply({"release-groups": [g for g in groups if g["id"] in params["query"]]})
 
     session = FakeSession(server)
     monkeypatch.setattr(app, "Http", lambda agent: Http(agent, session, lambda seconds: None))
@@ -165,8 +218,25 @@ def test_whole_run(tmp_path, monkeypatch, capsys):
     config.write_text(
         '[listenbrainz]\nusername = "me"\ntoken = "lbtoken"\n'
         '[jellyfin]\nurl = "http://jelly"\napi_key = "jfkey"\n[musicbrainz]\ncontact = "me@example.org"\n')
+
+    def start(output, *options):
+        session.calls.clear()
+        app.main(["--config", str(config), "--output", str(output), *options])
+        return list(session.calls)
+
+    start.broken = broken
+    return start
+
+
+def titles(output):
+    """The album titles below each heading."""
+    sections = output.read_text().split("\n## ")[1:]
+    return [re.findall(r"\*\* - \[(.*?)\]\(", section) for section in sections]
+
+
+def test_whole_run(tmp_path, run, capsys):
     output = tmp_path / "out.md"
-    app.main(["--config", str(config), "--output", str(output)])
+    first_run = run(output)
 
     printed = capsys.readouterr().out
     assert "Fav - Want [It] (1999)\n    3 listens" in printed
@@ -175,18 +245,17 @@ def test_whole_run(tmp_path, monkeypatch, capsys):
     assert "Inner" not in printed  # its only track is on "Have It"
     markdown = output.read_text()
     assert "- [ ] **Fav** - [Want \\[It\\]](https://musicbrainz.org/release-group/want) (1999): 3 listens" in markdown
-    assert "Hit" in markdown and "Have It" not in markdown
+    # "Want" and "Fresh" are candidates for several lists, but only appear in the first one.
+    assert titles(output) == [["Want \\[It\\]"], ["Fresh"], ["More"], ["Song Album"], ["Hit"]]
 
     def requested_again(*options):
-        session.calls.clear()
-        app.main(["--config", str(config), "--output", str(output), *options])
+        calls = run(output, *options)
         assert output.read_text() == markdown
-        return [url.rsplit("/", 1)[1] for url, _, _ in session.calls]
+        return [url.rsplit("/", 1)[1] for url, _, _ in calls]
 
-    first_run = list(session.calls)
     markdown = markdown.replace("- [ ] **Fav**", "- [x] **Fav**")
     output.write_text(markdown)  # requested_again() checks that the tick stays
-    assert requested_again() == ["Items", "artists", "release-groups", "Items"]
+    assert requested_again() == ["Items", "artists", "release-groups", "Items", "fresh_releases", "recording"]
     assert len(requested_again("--refresh")) == len(first_run)
 
     for url, _, headers in first_run:
@@ -196,13 +265,63 @@ def test_whole_run(tmp_path, monkeypatch, capsys):
         assert ("jfkey" in auth) == url.startswith("http://jelly/")
 
 
-def test_only_ticked_albums_are_read(tmp_path):
+@pytest.mark.parametrize("broken, empty", [("fresh_releases", 1), ("cf/recommendation", 3), ("metadata/recording", 3)])
+def test_extra_lists_may_fail(tmp_path, run, capsys, broken, empty):
+    run.broken.add(broken)
+    run(tmp_path / "out.md")
+    assert "Warning: leaving this list empty" in capsys.readouterr().err
+    found = titles(tmp_path / "out.md")
+    assert found[empty] == [] and found[0] and found[2] and found[4] == ["Hit"]
+
+
+def test_rejected_albums_stay_away(tmp_path, run):
+    output, other = tmp_path / "out.md", tmp_path / "other.md"
+    run(output)
+    output.write_text(re.sub(r"- \[ \](.*(Want|More))", r"- [-]\1", output.read_text()))
+    for target, options in ((output, []), (output, ["--refresh"]), (other, [])):
+        run(target, *options)
+        assert titles(target) == [[], ["Fresh"], [], ["Song Album"], ["Hit"]]
+
+    # Rejecting another one keeps the first two, and deleting a line undoes it.
+    output.write_text(output.read_text().replace("- [ ] **New**", "- [-] **New**"))
+    run(output)
+    rejected = app.rejected_path()
+    assert list(app.read_marks(rejected, "-")) == ["want", "more", "hit"]
+    lines = rejected.read_text().splitlines()
+    rejected.write_text("\n".join(line for line in lines if "/more)" not in line))
+    run(output)
+    assert titles(output)[2] == ["More"]
+    # With the last line break gone, new lines must still go on their own line.
+    output.write_text(output.read_text().replace("- [ ] **Other**", "- [-] **Other**"))
+    run(output)
+    assert list(app.read_marks(rejected, "-")) == ["want", "hit", "song"]
+
+
+def test_album_rejected_during_the_run(tmp_path, run, monkeypatch):
+    output = tmp_path / "out.md"
+    run(output)
+    collect = app.collect
+
+    def slow_collect(*args, **kwargs):
+        sections = collect(*args, **kwargs)
+        output.write_text(output.read_text().replace("- [ ] **New**", "- [-] **New**"))
+        return sections
+
+    monkeypatch.setattr(app, "collect", slow_collect)
+    run(output)
+    assert titles(output)[4] == []
+    assert list(app.read_marks(app.rejected_path(), "-")) == ["hit"]
+
+
+def test_only_marked_albums_are_read(tmp_path):
     path = tmp_path / "list.md"
-    assert app.read_ticks(path) == set()
+    assert app.read_marks(path, "xX") == {}
     link = "https://musicbrainz.org/release-group/"
     path.write_text(f"- [x] **A** - [One \\[1\\]]({link}a) (2000): 1 listen\n- [ ] **B** - [Two]({link}b)\n"
-                    f"- [X] **C** - [Three]({link}c)\n- [x] something else\n[x]({link}d)\n")
-    assert app.read_ticks(path) == {"a", "c"}
+                    f"- [X] **C** - [Three]({link}c)\n- [x] something else\n[x]({link}d)\n"
+                    f"- [-] **E** - [Five]({link}e) (2001): 2 listens\n")
+    assert set(app.read_marks(path, "xX")) == {"a", "c"}
+    assert app.read_marks(path, "-") == {"e": f"- [-] **E** - [Five]({link}e) (2001): 2 listens"}
 
 
 def test_cache_expires_and_survives_a_restart(tmp_path):

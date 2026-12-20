@@ -20,13 +20,16 @@ TIMEOUT = 30
 MAX_ATTEMPTS = 6
 MAX_WAIT = 60
 JELLYFIN_PAGE = 500
+LISTENBRAINZ_PAGE = 1000
+RECORDINGS_BATCH = 50
 MUSICBRAINZ_BATCH = 50
 
-# How many days answers are kept. Listening statistics and Jellyfin are never cached.
+# How many days answers are kept. Anything about the user and Jellyfin is never cached.
 SIMILAR_ARTISTS_DAYS = 30
 POPULAR_ALBUMS_DAYS = 14
 ALBUM_DETAILS_DAYS = 30
 TRACKLISTS_DAYS = 30
+RECORDINGS_DAYS = 30
 # Change this name when the fields of Album change, so old entries are fetched again.
 ALBUM_CACHE = "album-2"
 
@@ -125,22 +128,67 @@ class ListenBrainz:
     def top_artists(self, range_, count=100):
         return self._stats("artists", "artists", range_, count)
 
-    def top_release_groups(self, range_, count=100):
-        return self._stats("release-groups", "release_groups", range_, count)
+    def top_release_groups(self, range_):
+        """All albums played in that period."""
+        return self._stats("release-groups", "release_groups", range_)
 
-    def _stats(self, path, key, range_, count):
-        data = self.http.get(
-            f"{LISTENBRAINZ}/1/stats/user/{quote(self.username, safe='')}/{path}",
-            params={"range": range_, "count": count},
-            headers=self._auth,
-            interval=1,
-        )
-        if data is None:
-            raise ApiError(
-                f"ListenBrainz has no statistics for '{self.username}' in the range '{range_}' yet. "
-                "Try another one, for example --range year."
+    def _stats(self, path, key, range_, limit=None):
+        """The first entries of a statistic, or all of them without a limit."""
+        entries = []
+        while True:
+            data = self._get_user(
+                f"stats/user/{self._quoted_name}/{path}",
+                {"range": range_, "count": limit or LISTENBRAINZ_PAGE, "offset": len(entries)},
             )
-        return data["payload"][key]
+            if data is None:
+                raise ApiError(
+                    f"ListenBrainz has no statistics for '{self.username}' in the range '{range_}' yet. "
+                    "Try another one, for example --range year."
+                )
+            page = data["payload"][key]
+            entries += page
+            # The total is called total_artist_count or total_release_group_count.
+            total = data["payload"].get(f"total_{key.removesuffix('s')}_count") or 0
+            if limit or not page or len(entries) >= total:
+                return entries
+
+    def fresh_releases(self, days=90):
+        """Releases of the last days by artists the user listens to."""
+        data = self._get_user(
+            f"user/{self._quoted_name}/fresh_releases", {"days": days, "future": "false"}
+        )
+        return data["payload"]["releases"] if data else []
+
+    def recommended_recordings(self, count=200):
+        """Songs picked for the user, as {recording MBID: score}. Empty if there are none yet."""
+        data = self._get_user(
+            f"cf/recommendation/user/{self._quoted_name}/recording", {"count": count}
+        )
+        return {r["recording_mbid"]: r["score"] for r in data["payload"]["mbids"]} if data else {}
+
+    def albums_of_recordings(self, mbids):
+        """Returns {recording MBID: release group MBID}, without those that were not found."""
+        albums = {mbid: self.cache.get("recording-album", mbid) for mbid in mbids}
+        unknown = [mbid for mbid, album in albums.items() if album is MISSING]
+        for start in range(0, len(unknown), RECORDINGS_BATCH):
+            batch = unknown[start : start + RECORDINGS_BATCH]
+            data = self._get_user(
+                "metadata/recording/", {"recording_mbids": ",".join(batch), "inc": "release"}
+            ) or {}
+            found = {
+                mbid: ((data.get(mbid) or {}).get("release") or {}).get("release_group_mbid")
+                for mbid in batch
+            }
+            self.cache.put("recording-album", found, RECORDINGS_DAYS)
+            albums.update(found)
+        return {mbid: album for mbid, album in albums.items() if album}
+
+    @property
+    def _quoted_name(self):
+        return quote(self.username, safe="")
+
+    def _get_user(self, path, params):
+        return self.http.get(f"{LISTENBRAINZ}/1/{path}", params=params, headers=self._auth, interval=1)
 
     def similar_artists(self, artist_mbid):
         cached = self.cache.get("similar-artists", artist_mbid)
