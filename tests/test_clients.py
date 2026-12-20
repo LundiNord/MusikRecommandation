@@ -6,6 +6,7 @@ import requests
 import musikrecommandation as app
 from musikrecommandation.cache import DAY, MISSING, Cache
 from musikrecommandation.clients import MAX_ATTEMPTS, ApiError, Http, Jellyfin, ListenBrainz, MusicBrainz
+from musikrecommandation.recommend import Album, OwnedAlbum
 
 
 @pytest.fixture(autouse=True)
@@ -98,6 +99,26 @@ def test_jellyfin_reads_all_pages():
     assert [params["StartIndex"] for _, params, _ in http.session.calls] == [0, 2]
 
 
+def test_jellyfin_reads_tracks_of_an_album():
+    http = make_http([reply({"Items": [{"Name": "One"}, {"Name": "Two"}], "TotalRecordCount": 2})])
+    client = Jellyfin(http, "http://jelly", "key")
+    assert client.tracks(OwnedAlbum("Album", ("A",), id="7")) == ["One", "Two"]
+    assert http.session.calls[0][1]["ParentId"] == "7"
+    assert client.tracks(OwnedAlbum("Album", ("A",))) == []
+
+
+def test_tracklists_join_discs_and_are_cached():
+    def release(*discs):
+        return {"media": [{"tracks": [{"title": title} for title in disc]} for disc in discs]}
+
+    http = make_http([reply({"releases": [release("ab", "c"), release("abc"), release("a"), {"media": [{}]}]})])
+    client = MusicBrainz(http)
+    album = Album("rg", "Title", "Artist")
+    assert client.tracklists(album) == [["a"], ["a", "b", "c"]]
+    assert client.tracklists(album) == [["a"], ["a", "b", "c"]]
+    assert len(http.session.calls) == 1
+
+
 def test_config_names_missing_settings(tmp_path):
     path = tmp_path / "config.toml"
     path.write_text('[listenbrainz]\nusername = "me"\ntoken = " "\n[jellyfin]\nurl = "x"\napi_key = "y"\n')
@@ -114,13 +135,19 @@ def test_whole_run(tmp_path, monkeypatch, capsys):
                 "artist-credit": [{"name": artist}]}
 
     def server(url, params):
+        if url == "http://jelly/Items" and params.get("ParentId") == "1":
+            return reply({"Items": [{"Name": "Inner Song"}, {"Name": "Bonus"}], "TotalRecordCount": 2})
         if url == "http://jelly/Items":
-            return reply({"Items": [{"Name": "Have It", "AlbumArtist": "Fav"}], "TotalRecordCount": 1})
+            return reply({"Items": [{"Id": "1", "Name": "Have It", "AlbumArtist": "Fav"}], "TotalRecordCount": 1})
+        if url == "https://musicbrainz.org/ws/2/release":
+            title = "Inner Song" if params["release-group"] == "inner" else "Other Song"
+            return reply({"releases": [{"media": [{"tracks": [{"title": title}]}]}]})
         if url.endswith("/stats/user/me/artists"):
             return reply({"payload": {"artists": [{"artist_mbid": "fav", "artist_name": "Fav", "listen_count": 9}]}})
         if url.endswith("/stats/user/me/release-groups"):
             return reply({"payload": {"release_groups": [
-                {"release_group_mbid": "have", "listen_count": 6}, {"release_group_mbid": "want", "listen_count": 3}]}})
+                {"release_group_mbid": "have", "listen_count": 6}, {"release_group_mbid": "want", "listen_count": 3},
+                {"release_group_mbid": "inner", "listen_count": 4}]}})
         if "similar-artists" in url:
             return reply([{"artist_mbid": "new", "name": "New", "score": 5}])
         if url.endswith("/top-release-groups-for-artist/new"):
@@ -129,6 +156,7 @@ def test_whole_run(tmp_path, monkeypatch, capsys):
         assert url == "https://musicbrainz.org/ws/2/release-group"
         return reply({"release-groups": [
             group("have", "Have It", "Fav"), group("want", "Want [It]", "Fav"),
+            group("inner", "Inner", "Fav"),
             group("minor", "Minor", "New"), group("hit", "Hit", "New")]})
 
     session = FakeSession(server)
@@ -144,6 +172,7 @@ def test_whole_run(tmp_path, monkeypatch, capsys):
     assert "Fav - Want [It] (1999)\n    3 listens" in printed
     assert "New - Hit (1999)\n    similar to Fav" in printed
     assert "Have It" not in printed and "Minor" not in printed
+    assert "Inner" not in printed  # its only track is on "Have It"
     markdown = output.read_text()
     assert "- [ ] **Fav** - [Want \\[It\\]](https://musicbrainz.org/release-group/want) (1999): 3 listens" in markdown
     assert "Hit" in markdown and "Have It" not in markdown
@@ -155,7 +184,7 @@ def test_whole_run(tmp_path, monkeypatch, capsys):
         return [url.rsplit("/", 1)[1] for url, _, _ in session.calls]
 
     first_run = list(session.calls)
-    assert requested_again() == ["Items", "artists", "release-groups"]
+    assert requested_again() == ["Items", "artists", "release-groups", "Items"]
     assert len(requested_again("--refresh")) == len(first_run)
 
     for url, _, headers in first_run:

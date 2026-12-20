@@ -31,7 +31,7 @@ The first run takes around a minute because MetaBrainz allows one request per se
 To keep the load on MetaBrainz low, answers are kept in
 `~/.cache/musikrecommandation/` and later runs only fetch what is missing:
 
-- similar artists and album details: 30 days
+- similar artists, album details and track lists: 30 days
 - popular albums of an artist: 14 days, so brand-new albums can show up late
 
 Your listening statistics and your Jellyfin library are always read fresh. Use
@@ -43,6 +43,9 @@ Your listening statistics and your Jellyfin library are always read fresh. Use
   and title match. Edition suffixes such as "(Deluxe Edition)",
   disc numbers and umlaut spellings (ö/oe) are ignored. If an artist
   has several albums with the same title, owning one hides the others.
+- An album also counts as owned if one of your albums by the same artist contains at
+  least 90% of its tracks. For example, the two-disc edition of "The Fame Monster"
+  includes "The Fame".
 - Singles, live albums, compilations, remixes and bootlegs are left out, and so are
   albums that ListenBrainz could not link to MusicBrainz.
 - ListenBrainz sometimes answers scripts with a "Verifying your browser" page. The

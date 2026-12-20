@@ -27,6 +27,11 @@ _EDITION_SUFFIX = re.compile(
     rf"\s+{_PLAIN_EDITION}|\s*[(\[]{_DISC}[)\]]|\s+{_DISC})\s*$",
     re.IGNORECASE,
 )
+_GUESTS = re.compile(
+    r"\s*[(\[](?:with|feat|ft|featuring)\b[^()\[\]]*[)\]]|\s+(?:feat|ft|featuring)\b.*$", re.IGNORECASE
+)
+# Regional versions of an album often differ by a track, so not all of them have to be there.
+_ENOUGH_TRACKS = 0.9
 _LETTERS = str.maketrans({"ø": "o", "æ": "ae", "œ": "oe"})
 
 
@@ -58,6 +63,7 @@ class OwnedAlbum:
     title: str
     artists: tuple
     mbid: str | None = None
+    id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -94,10 +100,26 @@ def normalise_artist(artist):
     return normalise(re.sub(r"^the\s+", "", artist.strip(), flags=re.IGNORECASE))
 
 
-class Library:
-    """The albums in Jellyfin, searchable by MusicBrainz ID or by artist and title."""
+def normalise_track(title):
+    return normalise_title(_GUESTS.sub("", title))
 
-    def __init__(self, albums):
+
+class Library:
+    """The albums in Jellyfin, searchable by MusicBrainz ID, by artist and title, or by tracks.
+
+    owned_tracks: returns the track titles of an OwnedAlbum.
+    tracklists: returns the track titles of every version of an Album.
+    Both are only called when needed, as they may be slow.
+    """
+
+    def __init__(self, albums, owned_tracks=lambda owned: [], tracklists=lambda album: []):
+        self._owned_tracks = owned_tracks
+        self._tracklists = tracklists
+        self._known_tracks = {}
+        self._by_artist = defaultdict(list)
+        for album in albums:
+            for artist in {normalise_artist(artist) for artist in album.artists}:
+                self._by_artist[artist].append(album)
         self._mbids = {album.mbid.lower() for album in albums if album.mbid}
         self._names = {
             (normalise_artist(artist), normalise_title(album.title))
@@ -107,7 +129,31 @@ class Library:
 
     def has(self, album):
         name = (normalise_artist(album.artist), normalise_title(album.title))
-        return album.mbid.lower() in self._mbids or name in self._names
+        return (
+            album.mbid.lower() in self._mbids
+            or name in self._names
+            or self._is_part_of_another(album)
+        )
+
+    def _is_part_of_another(self, album):
+        """True for "The Fame" if "The Fame Monster" is there with "The Fame" as its second disc."""
+        collections = [
+            tracks for owned in self._by_artist.get(normalise_artist(album.artist), [])
+            if (tracks := self._tracks(owned))
+        ]
+        if not collections:
+            return False
+        versions = [{normalise_track(title) for title in titles} for titles in self._tracklists(album)]
+        return any(
+            len(version & tracks) >= _ENOUGH_TRACKS * len(version)
+            for version in versions if version
+            for tracks in collections
+        )
+
+    def _tracks(self, owned):
+        if owned not in self._known_tracks:
+            self._known_tracks[owned] = {normalise_track(t) for t in self._owned_tracks(owned)}
+        return self._known_tracks[owned]
 
 
 def played_not_owned(played, details, library, limit):
@@ -118,7 +164,9 @@ def played_not_owned(played, details, library, limit):
         if album and album.worth_buying and not library.has(album):
             count = entry["listen_count"]
             picks.append(Recommendation(album, f"{count} listen{'' if count == 1 else 's'}"))
-    return picks[:limit]
+            if len(picks) == limit:
+                break
+    return picks
 
 
 def rank_similar_artists(seeds, similar, known_mbids):
@@ -160,6 +208,8 @@ def discoveries(artists, candidates, details, library, played_mbids, limit):
     picks = []
     chosen = set()
     for artist in artists:
+        if len(picks) == limit:
+            break
         for mbid in candidates.get(artist.mbid, []):
             album = details.get(mbid)
             if (
@@ -171,4 +221,4 @@ def discoveries(artists, candidates, details, library, played_mbids, limit):
                     Recommendation(album, f"similar to {', '.join(artist.because_of)}")
                 )
                 break
-    return picks[:limit]
+    return picks

@@ -61,7 +61,7 @@ def collect(listenbrainz, musicbrainz, jellyfin, range_, limit, log=lambda messa
     log(f"  {len(owned)} albums found")
     if not owned:
         log("  Warning: no albums found, so nothing can be recognised as already owned.")
-    library = Library(owned)
+    library = Library(owned, jellyfin.tracks, musicbrainz.tracklists)
 
     log("Reading your listening statistics from ListenBrainz ...")
     top_artists = [a for a in listenbrainz.top_artists(range_) if a.get("artist_mbid")]

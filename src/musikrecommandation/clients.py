@@ -26,6 +26,7 @@ MUSICBRAINZ_BATCH = 50
 SIMILAR_ARTISTS_DAYS = 30
 POPULAR_ALBUMS_DAYS = 14
 ALBUM_DETAILS_DAYS = 30
+TRACKLISTS_DAYS = 30
 # Change this name when the fields of Album change, so old entries are fetched again.
 ALBUM_CACHE = "album-2"
 
@@ -217,6 +218,31 @@ class MusicBrainz:
             )
         return found
 
+    def tracklists(self, album):
+        """The track titles of every official version of an album, without duplicates."""
+        cached = self.cache.get("tracklists", album.mbid)
+        if cached is not MISSING:
+            return cached
+        data = self.http.get(
+            f"{MUSICBRAINZ}/release",
+            params={
+                "release-group": album.mbid, "status": "official",
+                "inc": "recordings", "fmt": "json", "limit": 100,
+            },
+            interval=1,
+        )
+        versions = {
+            tuple(
+                track["title"]
+                for medium in release.get("media") or []
+                for track in medium.get("tracks") or []
+            )
+            for release in (data or {}).get("releases", [])
+        }
+        tracklists = sorted(list(version) for version in versions if version)
+        self.cache.put("tracklists", {album.mbid: tracklists}, TRACKLISTS_DAYS)
+        return tracklists
+
 
 def _is_official(releases):
     """False if all releases are known to be bootlegs, promos or similar."""
@@ -230,16 +256,29 @@ class Jellyfin:
         self._auth = {"Authorization": f'MediaBrowser Token="{api_key}"'}
 
     def albums(self):
-        owned = []
+        return [
+            _owned_album(item)
+            for item in self._items(
+                {"IncludeItemTypes": "MusicAlbum", "Fields": "ProviderIds", "SortBy": "SortName"}
+            )
+        ]
+
+    def tracks(self, owned):
+        """The track titles of an album."""
+        if not owned.id:
+            return []
+        items = self._items({"IncludeItemTypes": "Audio", "ParentId": owned.id, "SortBy": "SortName"})
+        return [item.get("Name") or "" for item in items]
+
+    def _items(self, params):
+        found = []
         start = 0
         while True:
             page = self.http.get(
                 f"{self.url}/Items",
                 params={
-                    "IncludeItemTypes": "MusicAlbum",
+                    **params,
                     "Recursive": "true",
-                    "Fields": "ProviderIds",
-                    "SortBy": "SortName",
                     "StartIndex": start,
                     "Limit": JELLYFIN_PAGE,
                 },
@@ -248,10 +287,10 @@ class Jellyfin:
             if not isinstance(page, dict) or "Items" not in page:
                 raise ApiError("Jellyfin sent an unexpected answer. Check the url in the config.")
             items = page["Items"]
-            owned.extend(_owned_album(item) for item in items)
+            found.extend(items)
             start += len(items)
             if not items or start >= page.get("TotalRecordCount", 0):
-                return owned
+                return found
 
 
 def _owned_album(item):
@@ -262,4 +301,5 @@ def _owned_album(item):
         title=item.get("Name") or "",
         artists=tuple(sorted(artists)),
         mbid=(item.get("ProviderIds") or {}).get("MusicBrainzReleaseGroup"),
+        id=item.get("Id"),
     )

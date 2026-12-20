@@ -1,7 +1,7 @@
 import pytest
 
 from musikrecommandation.recommend import (
-    Album, Library, OwnedAlbum, discoveries, normalise_artist, normalise_title,
+    Album, Library, OwnedAlbum, discoveries, normalise_artist, normalise_title, normalise_track,
     played_not_owned, rank_similar_artists,
 )
 
@@ -48,6 +48,34 @@ def test_library_matches_by_id_or_name():
     assert library.has(album("ab"))
     assert library.has(album("other", "Dummy", "Portishead"))
     assert not library.has(album("other", "Dummy", "Someone Else"))
+
+
+def test_guests_in_track_titles_are_ignored():
+    for variant in ("Telephone (With Beyonce)", "Telephone [feat. Beyoncé]", "Telephone ft. Beyoncé"):
+        assert normalise_track(variant) == normalise_track("Telephone")
+    assert normalise_track("Telephone (Live)") != normalise_track("Telephone")
+    assert normalise_track("With or Without You") != normalise_track("With")
+
+
+def test_library_finds_albums_inside_other_albums():
+    songs = [f"Song {n}" for n in range(10)]
+    versions = {
+        "whole": [["Unknown"], songs], "regional": [[*songs[:9], "Again Again"]],
+        "partly": [[*songs[:8], "Else", "More"]], "unknown": [], "empty": [[]],
+    }
+    asked = []
+
+    def tracklists(wanted):
+        asked.append(wanted.artist)
+        return versions[wanted.mbid]
+
+    monster = OwnedAlbum("The Fame Monster", ("Lady Gaga",), id="1")
+    library = Library([monster], lambda owned: ["Bad Romance", *songs], tracklists)
+    found = [mbid for mbid in versions if library.has(album(mbid, "The Fame", "Lady Gaga"))]
+    assert found == ["whole", "regional"]
+    # Nothing is looked up for artists that are not in the library.
+    assert not library.has(album("whole", "The Fame", "Someone Else"))
+    assert set(asked) == {"Lady Gaga"}
 
 
 def test_played_not_owned_filters_and_sorts():
